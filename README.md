@@ -16,7 +16,7 @@ ChatGPT, Claude, Gemini를 단축키 하나로 띄우고 숨기는 가벼운 창
 
 ## 필요한 것
 - Windows, Python 3, Chrome
-- `pip install psutil pystray pillow`
+- `pip install psutil pystray pillow pywinauto` (pywinauto는 계정 추가·전환 창의 주소를 읽는 데 씀)
 
 ## 실행
 - `AI컴패니언 실행.bat` 더블클릭, 또는 `pythonw ai_companion.py`

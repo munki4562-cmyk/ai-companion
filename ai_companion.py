@@ -39,6 +39,21 @@ MARGIN = 16
 ESC_HIDES = True
 CACHE_MB = 100  # 페이지 캐시 상한(MB). Code Cache 등 다른 저장소는 따로 쌓인다.
 
+# 계정 추가·전환은 서비스가 새 창으로 연다. --app 창 밖의 일반 창으로 열려
+# 컴패니언 창(항상 위) 뒤에 가려지고, 로그인이 끝나도 본창에 반영되지 않는다.
+# 그래서 새 창의 주소를 읽어 로그인 흐름이면 컴패니언 자리로 올리고,
+# 서비스 주소에 도착하면 그 주소로 본창을 다시 연다.
+SERVICE_HOSTS = {
+    "gpt": ("chatgpt.com",),
+    "claude": ("claude.ai",),
+    "gemini": ("gemini.google.com",),
+}
+LOGIN_HOSTS = (
+    "accounts.google.", "accounts.youtube.com", "auth.openai.com", "auth0.openai.com",
+    "appleid.apple.com", "login.microsoftonline.com", "login.live.com",
+)
+WATCH_MS = 700  # 새 창 확인 간격
+
 APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "AICompanion"
 PROFILE_DIR = APP_DIR / "profile"
 STATE_FILE = APP_DIR / "state.json"
@@ -63,7 +78,7 @@ except Exception:
 
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 VK_SPACE, VK_ESCAPE = 0x20, 0x1B
-WM_HOTKEY, WM_CLOSE, WM_QUIT, WM_APP = 0x0312, 0x0010, 0x0012, 0x8000
+WM_HOTKEY, WM_CLOSE, WM_QUIT, WM_TIMER, WM_APP = 0x0312, 0x0010, 0x0012, 0x0113, 0x8000
 SW_HIDE, SW_SHOW, SW_RESTORE = 0, 5, 9
 HWND_TOPMOST = wt.HWND(-1)
 SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x1, 0x2, 0x40
@@ -100,6 +115,9 @@ user32.GetAncestor.restype = wt.HWND
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
 user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
 user32.PostMessageW.argtypes = [wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
 user32.PostThreadMessageW.argtypes = [wt.DWORD, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
@@ -171,6 +189,50 @@ def our_windows():
     return found
 
 
+_uia_desktop = None
+
+
+def window_url(hwnd):
+    """Chrome 창 주소창의 주소를 UI 자동화로 읽는다. 못 읽으면 빈 문자열."""
+    global _uia_desktop
+    try:
+        if _uia_desktop is None:
+            import warnings
+            warnings.filterwarnings("ignore")
+            from pywinauto import Desktop
+            _uia_desktop = Desktop(backend="uia")
+        win = _uia_desktop.window(handle=hwnd)
+        for edit in win.descendants(control_type="Edit"):
+            try:
+                value = edit.iface_value.CurrentValue
+            except Exception:
+                continue
+            if value and "." in value and " " not in value.strip():
+                value = value.strip()
+                return value if "://" in value else "https://" + value
+    except Exception as e:
+        log(f"주소 읽기 실패: {e!r}")
+    return ""
+
+
+def url_host(url):
+    rest = url.split("://", 1)[-1]
+    return rest.split("/", 1)[0].split("?", 1)[0].lower()
+
+
+def service_for_url(url):
+    host = url_host(url)
+    for key, hosts in SERVICE_HOSTS.items():
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return key
+    return None
+
+
+def is_login_url(url):
+    host = url_host(url)
+    return any(host.startswith(h) or ("." + h) in host for h in LOGIN_HOSTS)
+
+
 def ensure_gray_theme():
     """창 위쪽 제목줄을 연한 회색으로 맞춘다(기본 연파랑 대신).
     전용 Chrome이 꺼져 있을 때만 호출한다. 켜져 있으면 Chrome이 설정 파일을 덮어쓴다."""
@@ -216,7 +278,12 @@ class Companion:
         self.fg_keys = False
         self.thread_id = None
         self.tray = None
+        self.extra = {}  # 서비스가 따로 연 창 -> 연 당시 서비스 키 (None이면 관여하지 않는 창)
         self._load_state()
+        # 시작할 때 이미 떠 있던 기타 창은 건드리지 않는다
+        for hwnd in our_windows():
+            if hwnd not in self.hwnds.values():
+                self.extra[hwnd] = None
 
     # ── 상태 저장 ──
     def _load_state(self):
@@ -260,11 +327,11 @@ class Companion:
         y = work.bottom - h - int(MARGIN * scale)
         return x, y, w, h
 
-    def launch(self, key):
+    def launch(self, key, url=None):
         if not self.browser:
             self.notify("Chrome이나 Edge를 찾지 못했어.")
             return None
-        url = next(s[2] for s in SERVICES if s[0] == key)
+        url = url or next(s[2] for s in SERVICES if s[0] == key)
         before = set(our_windows())
         if not before:
             ensure_gray_theme()
@@ -363,6 +430,63 @@ class Companion:
         for hwnd in our_windows():
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
+    # ── 서비스가 따로 연 창(계정 추가·전환, 로그인) 처리 ──
+    def companion_rect(self, key):
+        h = self.hwnds.get(key)
+        if h and user32.IsWindow(h):
+            r = wt.RECT()
+            user32.GetWindowRect(h, ctypes.byref(r))
+            if r.right - r.left > 100:
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+        return self.default_rect()
+
+    def watch_extra_windows(self):
+        for hwnd in list(self.extra):
+            if not user32.IsWindow(hwnd):
+                self.extra.pop(hwnd, None)
+        tracked = set(self.hwnds.values())
+        for hwnd in our_windows():
+            if hwnd in tracked or not user32.IsWindowVisible(hwnd):
+                continue
+            if hwnd in self.extra and self.extra[hwnd] is None:
+                continue  # 관여하지 않기로 한 창
+            url = window_url(hwnd)
+            if not url:
+                continue
+            target = service_for_url(url)
+            if hwnd not in self.extra:
+                # 새로 뜬 창: 로그인 흐름이나 서비스 주소일 때만 관여한다
+                if not (target or is_login_url(url)):
+                    self.extra[hwnd] = None
+                    continue
+                origin = self.current
+                self.extra[hwnd] = origin
+                x, y, w, h = self.companion_rect(origin)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)
+                self.focus(hwnd)
+                log(f"새 창 감지({origin}): {url_host(url)}")
+            if target:
+                self.adopt(hwnd, target, url)
+
+    def adopt(self, hwnd, key, url):
+        """따로 열린 창이 서비스 주소에 도착하면 그 주소로 본창을 다시 연다."""
+        origin = self.extra.pop(hwnd, None) or key
+        x, y, w, h = self.companion_rect(origin)
+        old = self.hwnds.pop(key, None)
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        if old and user32.IsWindow(old):
+            user32.PostMessageW(old, WM_CLOSE, 0, 0)
+        log(f"본창 교체: {key} -> {url_host(url)}{'/' + url.split('/', 3)[3][:40] if url.count('/') >= 3 else ''}")
+        self.current = key
+        new = self.launch(key, url)
+        if new:
+            # Chrome이 뜬 직후 자기 기억 위치로 한 번 더 옮기므로 잠시 뒤 다시 맞춘다
+            for _ in range(3):
+                user32.SetWindowPos(new, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)
+                time.sleep(0.4)
+            self.focus(new)
+        self._save_state()
+
     # ── 컴패니언 창이 앞에 있을 때만 쓰는 단축키 ──
     def set_fg_keys(self, on):
         if on == self.fg_keys:
@@ -387,11 +511,22 @@ class Companion:
             pass
 
     # ── 메시지 루프(단축키 스레드) ──
+    def _register_toggle_hotkey(self):
+        """Ctrl+Space 전역 단축키를 등록한다. 성공 시 True 반환."""
+        return bool(user32.RegisterHotKey(None, HK_TOGGLE, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE))
+
     def run_loop(self):
         self.thread_id = kernel32.GetCurrentThreadId()
-        if not user32.RegisterHotKey(None, HK_TOGGLE, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE):
-            self.notify("Ctrl+Space를 다른 프로그램이 쓰고 있어서 등록하지 못했어.")
-            log(f"Ctrl+Space 등록 실패, 오류 {ctypes.get_last_error()}")
+        # 부팅 직후 다른 앱과 타이밍이 겹쳐 등록 실패(오류 1409)할 수 있으므로,
+        # 실패 시 3초 간격 타이머로 성공할 때까지 자동 재시도한다.
+        retry_timer_id = 0
+        hotkey_registered = self._register_toggle_hotkey()
+        if hotkey_registered:
+            log("Ctrl+Space 등록 완료")
+        else:
+            self.notify("Ctrl+Space가 사용 중이라 3초마다 자동 재시도합니다.")
+            log(f"Ctrl+Space 등록 실패, 오류 {ctypes.get_last_error()} (자동 재시도 시작)")
+            retry_timer_id = user32.SetTimer(None, 0, 3000, None)
 
         def on_fg(hook, event, hwnd, *rest):
             root = user32.GetAncestor(hwnd, GA_ROOT) if hwnd else None
@@ -401,10 +536,21 @@ class Companion:
         user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
                                self._fg_proc, 0, 0, WINEVENT_OUTOFCONTEXT)
 
+        watch_timer_id = user32.SetTimer(None, 0, WATCH_MS, None)
+
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             try:
-                if msg.message == WM_HOTKEY:
+                if msg.message == WM_TIMER and msg.wParam == watch_timer_id:
+                    self.watch_extra_windows()
+                elif msg.message == WM_TIMER and not hotkey_registered:
+                    if self._register_toggle_hotkey():
+                        hotkey_registered = True
+                        if retry_timer_id:
+                            user32.KillTimer(None, retry_timer_id)
+                            retry_timer_id = 0
+                        log("Ctrl+Space 재시도 등록 완료")
+                elif msg.message == WM_HOTKEY:
                     hk = msg.wParam
                     if hk == HK_TOGGLE:
                         self.toggle()
@@ -421,6 +567,9 @@ class Companion:
                         self.switch(SERVICES[cmd][0])
             except Exception as e:
                 log(f"오류: {e!r}")
+        if retry_timer_id:
+            user32.KillTimer(None, retry_timer_id)
+        user32.KillTimer(None, watch_timer_id)
         self.set_fg_keys(False)
         user32.UnregisterHotKey(None, HK_TOGGLE)
         self._save_state()
