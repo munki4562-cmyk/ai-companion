@@ -2,6 +2,10 @@
 
 ChatGPT, Claude, Gemini를 단축키 하나로 띄우고 숨기는 가벼운 창 도구. Windows(`ai_companion.py`)와 macOS(`mac/`)를 지원한다.
 
+![작업 중에 Option+Space로 띄워서 묻고 다시 숨기는 모습](docs/demo.gif)
+
+맥에서 표를 보다가 `Option+Space`로 띄워 물어보고 다시 숨기는 모습 ([mp4](docs/demo.mp4)). 표는 예시용 가짜 데이터다.
+
 ## 동작 방식
 - 전용 프로필(`%LOCALAPPDATA%\AICompanion\profile`)로 Chrome `--app` 창을 띄운다.
 - `Ctrl+Space`: 창 띄우기/숨기기 (전역 단축키)
