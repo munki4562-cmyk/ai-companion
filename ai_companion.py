@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import psutil
 import pystray
@@ -48,9 +49,10 @@ SERVICE_HOSTS = {
     "claude": ("claude.ai",),
     "gemini": ("gemini.google.com",),
 }
-LOGIN_HOSTS = (
-    "accounts.google.", "accounts.youtube.com", "auth.openai.com", "auth0.openai.com",
-    "appleid.apple.com", "login.microsoftonline.com", "login.live.com",
+LOGIN_HOSTS = (  # 정확히 이 호스트일 때만 로그인 흐름으로 본다
+    "accounts.google.com", "accounts.google.co.kr", "accounts.youtube.com",
+    "auth.openai.com", "auth0.openai.com", "appleid.apple.com",
+    "login.microsoftonline.com", "login.live.com",
 )
 WATCH_MS = 700  # 새 창 확인 간격
 
@@ -202,35 +204,59 @@ def window_url(hwnd):
             from pywinauto import Desktop
             _uia_desktop = Desktop(backend="uia")
         win = _uia_desktop.window(handle=hwnd)
-        for edit in win.descendants(control_type="Edit"):
+        # 페이지 안 입력칸이 아니라 브라우저 자체 주소창(OmniboxViewViews)만 읽는다
+        for edit in win.descendants(control_type="Edit", class_name="OmniboxViewViews"):
             try:
-                value = edit.iface_value.CurrentValue
+                value = (edit.iface_value.CurrentValue or "").strip()
             except Exception:
                 continue
-            if value and "." in value and " " not in value.strip():
-                value = value.strip()
+            if value:
                 return value if "://" in value else "https://" + value
     except Exception as e:
-        log(f"주소 읽기 실패: {e!r}")
+        log(f"주소 읽기 실패: {type(e).__name__}")
     return ""
 
 
+def parse_url(url):
+    """브라우저처럼 해석한 (호스트, 경로). 믿을 수 없는 주소면 None."""
+    if not url or "\\" in url or any(ord(c) < 0x21 for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    if parts.username is not None or parts.password is not None or parts.port is not None:
+        return None
+    return host.lower().rstrip("."), parts.path or "/"
+
+
 def url_host(url):
-    rest = url.split("://", 1)[-1]
-    return rest.split("/", 1)[0].split("?", 1)[0].lower()
+    parsed = parse_url(url)
+    return parsed[0] if parsed else ""
 
 
 def service_for_url(url):
     host = url_host(url)
     for key, hosts in SERVICE_HOSTS.items():
-        if any(host == h or host.endswith("." + h) for h in hosts):
+        if host in hosts:  # 정확히 같은 호스트만
             return key
     return None
 
 
+def service_url(url):
+    """검증한 호스트와 경로만으로 https 주소를 다시 만든다(질의·조각은 버림)."""
+    parsed = parse_url(url)
+    if not parsed or not service_for_url(url):
+        return None
+    host, path = parsed
+    return urlunsplit(("https", host, quote(path, safe="/-._~%"), "", ""))
+
+
 def is_login_url(url):
-    host = url_host(url)
-    return any(host.startswith(h) or ("." + h) in host for h in LOGIN_HOSTS)
+    return url_host(url) in LOGIN_HOSTS
 
 
 def ensure_gray_theme():
@@ -470,15 +496,18 @@ class Companion:
 
     def adopt(self, hwnd, key, url):
         """따로 열린 창이 서비스 주소에 도착하면 그 주소로 본창을 다시 연다."""
+        safe_url = service_url(url)
+        if not safe_url:
+            return
         origin = self.extra.pop(hwnd, None) or key
         x, y, w, h = self.companion_rect(origin)
         old = self.hwnds.pop(key, None)
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         if old and user32.IsWindow(old):
             user32.PostMessageW(old, WM_CLOSE, 0, 0)
-        log(f"본창 교체: {key} -> {url_host(url)}{'/' + url.split('/', 3)[3][:40] if url.count('/') >= 3 else ''}")
+        log(f"본창 교체: {key} -> {url_host(safe_url)}")
         self.current = key
-        new = self.launch(key, url)
+        new = self.launch(key, safe_url)
         if new:
             # Chrome이 뜬 직후 자기 기억 위치로 한 번 더 옮기므로 잠시 뒤 다시 맞춘다
             for _ in range(3):
