@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "AI 컴패니언 입력칸 포커스",
+  "version": "1.0",
+  "description": "컴패니언 창이 앞으로 오면 채팅 입력칸에 커서를 둔다.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*"
+      ],
+      "js": ["focus.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
